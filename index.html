@@ -231,6 +231,8 @@ progress::-webkit-progress-value{background:var(--accent)}
 .related h4{margin:0;flex-basis:100%;font-size:12px;color:var(--sub);font-weight:500}
 .related a{display:inline-flex;align-items:center;gap:6px;max-width:100%;min-height:44px;padding:7px 10px;border-radius:9px;border:1px solid #264774;background:#10203a;color:#9dcbff;text-decoration:none;overflow-wrap:anywhere;font-size:13px}
 .related a>span{pointer-events:none}
+.related a.unread-link{border-color:#54d6bf;background:#103532;color:#c3fff2}
+.related .link-badge{flex:none;padding:1px 6px;border-radius:6px;background:#78e7cf;color:#082c29;font-size:11px;font-weight:700}
 .related a:hover,.related a:focus-visible{background:#18335b;outline:1px solid var(--blue)}
 #memos{margin-bottom:10px;padding:10px 13px;border:1px solid #263951;border-radius:13px;background:#0e1724}
 #memos h2{font-size:12px;color:var(--blue);margin:0 0 4px}
@@ -1049,7 +1051,7 @@ function expireBars() {
 document.addEventListener('visibilitychange', expireBars);
 window.addEventListener('pageshow', expireBars);
 
-function card(row, heading = row.title, spending = false) {
+function card(row, heading = row.title, spending = false, unreadLinks) {
   const item = element('li');
   const details = element('details');
   const summary = element('summary');
@@ -1096,7 +1098,7 @@ function card(row, heading = row.title, spending = false) {
   if (tracked) progressView(row.progress, summary, info);
   for (const memo of row.memos || []) appendMemo(info, memo, summary);
   if (!finished || row.checkedAt) info.append(runTimeline(row, tracked, finished));
-  appendRelated(info, row);
+  appendRelated(info, row, unreadLinks);
   details.append(summary, info);
   item.append(details);
   return item;
@@ -1144,12 +1146,20 @@ function appendMemo(container, memo, summary) {
   container.append(detail);
   return detail;
 }
-function appendRelated(info, row) {
+function appendRelated(info, row, unreadLinks) {
   const links = element('div');
   links.className = 'related';
-  for (const link of row.links || []) {
+  // GAS generates comparison marks in the original link order, before URL filtering.
+  const marks = row.comparison?.links;
+  for (const [index,link] of (row.links || []).entries()) {
     const anchor = externalLink(link);
     if (!anchor) continue;
+    if (Array.isArray(marks) && marks.length === row.links.length && unreadLinks?.has(marks[index])) {
+      const badge = element('span','新着');
+      badge.className = 'link-badge';
+      anchor.className = 'unread-link';
+      anchor.prepend(badge);
+    }
     links.append(anchor);
   }
   if (!links.childElementCount) return;
@@ -1648,7 +1658,6 @@ function orderedCards(rows) {
   return [...rows].sort((a, b) => rank(a) === rank(b) ? 0 : rank(a) - rank(b));
 }
 const comparisonKey = 'dot-dashboard.comparison.v1';
-const recentWindow = 30 * 60 * 1000;
 const summaryViews = new WeakMap();
 let comparisonInMemory;
 function readComparison() {
@@ -1669,6 +1678,7 @@ function recentChanges(data) {
   const newer = !Number.isFinite(saved?.fetched) || fetched >= saved.fetched;
   const rows = {};
   const changes = new Map();
+  const unreadLinks = new Set();
   const visible = [];
   const receipts = data.receipts;
   const seen = (mark,since) => {
@@ -1681,42 +1691,48 @@ function recentChanges(data) {
     const old = saved?.rows?.[task.key] || {};
     const record = {};
     const labels = [];
-    function display(type,mark,until,label) {
+    function display(type,mark,stamp,label) {
       if (task.cancelled) return;
+      if (type === 'link') unreadLinks.add(mark);
       if (!labels.includes(label)) labels.push(label);
-      visible.push({key:task.key,type,mark,until,ticket:receipts?.tickets?.[mark]?.ticket});
+      visible.push({key:task.key,type,mark,stamp,ticket:receipts?.tickets?.[mark]?.ticket});
     }
-    function compare(name, value, changed, label) {
-      const before = old[name];
-      const known = validSession(value);
-      const mark = known ? value : before;
-      if (!validSession(mark)) return;
-      record[name] = mark;
-      const start = changed && newer;
-      const since = start ? old[name+'At'] || saved?.fetched || 0 : old[name+'Since'] || 0;
-      const until = start ? now + recentWindow : mark === before ? old[name+'Until'] : 0;
-      record[name+'At'] = known ? fetched : old[name+'At'];
-      if (Number.isFinite(until) && until > now && !seen(mark,since)) {
-        record[name+'Until'] = until;
-        record[name+'Since'] = since;
-        if (known) display(name,mark,until,label);
+    const knownStage = validSession(current.stage);
+    const stage = knownStage ? current.stage : old.stage;
+    if (validSession(stage)) {
+      record.stage = stage;
+      record.stageAt = knownStage ? fetched : old.stageAt;
+      const advanced = newer && knownStage && validSession(old.stage) && current.earlier?.includes(old.stage);
+      const since = advanced ? old.stageAt || saved?.fetched || 0 : old.stageSince || 0;
+      // Import a still-visible notice from the previous timed format once.
+      const previous = old.stageUnreadAt ?? (old.stageUntil > now ? old.stageAt : undefined);
+      const unreadAt = advanced ? fetched : stage === old.stage ? previous : undefined;
+      if (Number.isFinite(unreadAt) && !seen(stage,since)) {
+        record.stageUnreadAt = unreadAt;
+        record.stageSince = since;
+        if (knownStage) display('stage',stage,unreadAt,'配送が進行');
       }
     }
-    compare('stage',current.stage,validSession(old.stage) && current.earlier?.includes(old.stage),'配送が進行');
     const oldLinks = Array.isArray(old.links) ? old.links.filter(validSession) : null;
     const links = Array.isArray(current.links) ? current.links.filter(validSession) : null;
     if (links || oldLinks) {
       record.links = [...new Set([...(oldLinks || []),...(links || [])])].slice(-100);
-      const pending = new Map(Object.entries(old.pendingLinks || {}));
-      if (validSession(old.added)) pending.set(old.added,old.linkUntil);
-      if (newer && oldLinks && links) {
-        for (const mark of links) if (!oldLinks.includes(mark)) pending.set(mark,now + recentWindow);
+      // Keep unread links until acknowledgement. Import only live notices from the timed format.
+      const pending = new Map(Object.entries(old.unreadLinks || {}));
+      const timed = new Map(Object.entries(old.pendingLinks || {}));
+      if (validSession(old.added)) timed.set(old.added,old.linkUntil);
+      for (const [mark,until] of timed) {
+        if (Number.isFinite(until) && until > now) pending.set(mark,saved.fetched);
       }
-      for (const [mark,until] of pending) {
-        if (!validSession(mark) || !Number.isFinite(until) || until <= now || seen(mark,0)) continue;
-        if (!record.pendingLinks) record.pendingLinks = {};
-        record.pendingLinks[mark] = until;
-        if (links?.includes(mark)) display('link',mark,until,'リンク追加');
+      if (newer && oldLinks && links) {
+        for (const mark of links) if (!oldLinks.includes(mark)) pending.set(mark,fetched);
+      }
+      for (const [mark,addedAt] of pending) {
+        if (!validSession(mark) || !Number.isFinite(addedAt) || seen(mark,0)) continue;
+        if (links && !links.includes(mark)) continue;
+        if (!record.unreadLinks) record.unreadLinks = {};
+        record.unreadLinks[mark] = addedAt;
+        if (links) display('link',mark,addedAt,'リンク追加');
       }
     }
     rows[task.key] = record;
@@ -1724,7 +1740,7 @@ function recentChanges(data) {
   }
   if (newer && Object.keys(rows).length) saveComparison({fetched,rows});
   let saving = false;
-  return {changes, async markRead() {
+  return {changes, unreadLinks, async markRead() {
     if (saving || !session || !Number.isSafeInteger(receipts?.at)) return false;
     const tickets = [...new Set(visible.map(item=>item.ticket))];
     if (!tickets.length || !tickets.every(validSession)) return false;
@@ -1738,20 +1754,21 @@ function recentChanges(data) {
       }
       const latest = readComparison();
       let modified = false;
-      for (const {key,type,mark,until} of visible) {
+      for (const {key,type,mark,stamp} of visible) {
         const row = latest?.rows?.[key];
         if (type === 'link') {
-          if (row?.pendingLinks?.[mark] !== until) continue;
-          delete row.pendingLinks[mark];
+          if (row?.unreadLinks?.[mark] !== stamp) continue;
+          delete row.unreadLinks[mark];
         } else {
-          if (row?.[type] !== mark || row[type+'Until'] !== until || row[type+'Since'] >= receipts.at) continue;
-          delete row[type+'Until'];
-          delete row[type+'Since'];
+          if (row?.stage !== mark || row.stageUnreadAt !== stamp || row.stageSince >= receipts.at) continue;
+          delete row.stageUnreadAt;
+          delete row.stageSince;
         }
         modified = true;
       }
       if (modified) saveComparison(latest);
       changes.clear();
+      unreadLinks.clear();
       return true;
     } finally {
       saving = false;
@@ -1773,7 +1790,8 @@ function setupHighlights(container, data, targets, recent) {
         if (fold) revealTarget(fold);
         const details = target.querySelector('details');
         if (details) revealTarget(details);
-        const focus = details?.querySelector('summary') || target;
+        const focus = section.classList.contains('recent-entries') && details?.querySelector('.unread-link')
+          || details?.querySelector('summary') || target;
         if (!details) focus.tabIndex = -1;
         focus.focus({preventScroll:true});
         requestAnimationFrame(() => focus.scrollIntoView({block:'center'}));
@@ -1818,6 +1836,10 @@ function setupHighlights(container, data, targets, recent) {
         status.textContent = '既読を同期できません。更新して再試行してください。';
         mark.disabled = false;
         return;
+      }
+      for (const anchor of container.querySelectorAll('.unread-link')) {
+        anchor.classList.remove('unread-link');
+        anchor.querySelector('.link-badge')?.remove();
       }
       if (section.isConnected) {
         section.remove();
@@ -2324,7 +2346,7 @@ function showDashboard(input) {
       for (const row of ordered) {
         const expense = spending && Array.isArray(row.monthly);
         const heading = expense ? spendingView.heading(row) : row.title;
-        const item = card(row,heading,expense);
+        const item = card(row,heading,expense,recent.unreadLinks);
         item.spending = expense;
         targets.set(row,item);
         addPin(list, item, row);
@@ -2357,7 +2379,7 @@ function showDashboard(input) {
         const archive = element('ul');
         for (const row of done) archive.append(manualCard(row));
         for (const row of orderedCards(archived)) {
-          const item = card(row);
+          const item = card(row,row.title,false,recent.unreadLinks);
           targets.set(row,item);
           archive.append(item);
         }
